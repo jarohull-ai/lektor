@@ -1,0 +1,22 @@
+{
+  "Generated %n audio parts": {
+    "one": "Generated %n audio part",
+    "other": "Generated %n audio parts"
+  },
+  "Combining %n parts into %1...": {
+    "one": "Combining %n part into %1...",
+    "other": "Combining %n parts into %1..."
+  },
+  "%1 words · ~%2 · %n Shorts parts": {
+    "one": "%1 words · ~%2 · %n Shorts part",
+    "other": "%1 words · ~%2 · %n Shorts parts"
+  },
+  "%n saved parts": {
+    "one": "%n saved part",
+    "other": "%n saved parts"
+  },
+  "Combine %n parts into audiobook": {
+    "one": "Combine %n part into audiobook",
+    "other": "Combine %n parts into audiobook"
+  }
+}

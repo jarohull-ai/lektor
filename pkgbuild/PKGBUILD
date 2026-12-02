@@ -1,0 +1,23 @@
+pkgname=lektor
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Turn pasted book chapters into audio clips, YouTube Shorts parts, and M4B audiobooks'
+arch=('x86_64' 'aarch64')
+license=('MIT')
+depends=('qt6-base' 'qt6-declarative' 'qt6-multimedia' 'qt6-svg' 'qt6-wayland' 'ffmpeg' 'xdg-desktop-portal')
+makedepends=('gcc' 'make')
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/.."
+  ./bin/build
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 build/lektor "$pkgdir/usr/bin/lektor"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$startdir/lektor.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/lektor.svg"
+  install -Dm644 "$startdir/lektor.desktop" "$pkgdir/usr/share/applications/lektor.desktop"
+}

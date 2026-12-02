@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Lektor
+Name[pl]=Lektor
+Comment=Turn pasted book chapters into audio clips, YouTube Shorts parts, and audiobooks
+Comment[pl]=Zamień wklejone rozdziały książek w pliki audio, części pod Shorts i audiobooki
+Exec=lektor
+Icon=lektor
+Terminal=false
+Categories=AudioVideo;Audio;Utility;
+StartupWMClass=lektor
