@@ -51,6 +51,37 @@ private slots:
         QVERIFY(args.contains("/tmp/out.srt"));
     }
 
+    void supportsPiperVoicesAndLengthScale() {
+        QVERIFY(Backend::isPiperVoice("piper:bass_high.onnx"));
+        QVERIFY(!Backend::isPiperVoice("pl-PL-MarekNeural"));
+        QCOMPARE(Backend::piperLengthScale(0), 1.0);
+        QVERIFY(Backend::piperLengthScale(25) < 1.0);
+        QVERIFY(Backend::piperLengthScale(-20) > 1.0);
+
+        const QStringList args = Backend::buildPiperArgs(
+            "/voices/bass_high.onnx", "/voices/bass_high.onnx.json", "/tmp/in.txt", "/tmp/out.wav", 20);
+        QVERIFY(args.contains("-m"));
+        QVERIFY(args.contains("/voices/bass_high.onnx"));
+        QVERIFY(args.contains("-c"));
+        QVERIFY(args.contains("/voices/bass_high.onnx.json"));
+        QVERIFY(args.contains("--length-scale"));
+        QVERIFY(args.contains("0.833"));
+
+        QTemporaryDir cfgDir, voicesDir;
+        write(voicesDir.filePath("bass_high.onnx"), "dummy");
+        write(voicesDir.filePath("bass.onnx"), "dummy");
+        Backend b(cfgDir.path(), nullptr, voicesDir.path());
+        bool foundHigh = false;
+        bool foundMed = false;
+        for (const QVariant &v : b.voices()) {
+            const QString id = v.toMap().value("id").toString();
+            if (id == "piper:bass_high.onnx") foundHigh = true;
+            if (id == "piper:bass.onnx") foundMed = true;
+        }
+        QVERIFY(foundHigh);
+        QVERIFY(foundMed);
+    }
+
     void buildsChapterMetadata() {
         const QList<QPair<QString, double>> chapters = {
             {"01_wstep", 12.5},

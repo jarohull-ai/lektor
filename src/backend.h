@@ -20,6 +20,7 @@ class Backend : public QObject {
 
     Q_PROPERTY(QString outputDir READ outputDir WRITE setOutputDir NOTIFY settingsChanged)
     Q_PROPERTY(QString voice READ voice WRITE setVoice NOTIFY settingsChanged)
+    Q_PROPERTY(bool currentVoiceIsPiper READ currentVoiceIsPiper NOTIFY settingsChanged)
     Q_PROPERTY(int ratePercent READ ratePercent WRITE setRatePercent NOTIFY settingsChanged)
     Q_PROPERTY(int pitchHz READ pitchHz WRITE setPitchHz NOTIFY settingsChanged)
     Q_PROPERTY(bool splitForShorts READ splitForShorts WRITE setSplitForShorts NOTIFY settingsChanged)
@@ -31,14 +32,15 @@ class Backend : public QObject {
     Q_PROPERTY(QString statusText READ statusText NOTIFY stateChanged)
     Q_PROPERTY(QString errorText READ errorText NOTIFY stateChanged)
 
-    Q_PROPERTY(QVariantList voices READ voices CONSTANT)
+    Q_PROPERTY(QVariantList voices READ voices NOTIFY voicesChanged)
     Q_PROPERTY(QVariantList clips READ clips NOTIFY clipsChanged)
     Q_PROPERTY(int selectedClipCount READ selectedClipCount NOTIFY clipsChanged)
     Q_PROPERTY(QString nextPartTitle READ nextPartTitle NOTIFY clipsChanged)
     Q_PROPERTY(QString playingPath READ playingPath WRITE setPlayingPath NOTIFY playingPathChanged)
 
 public:
-    explicit Backend(const QString &configDir = {}, FilePicker *picker = nullptr, QObject *parent = nullptr);
+    explicit Backend(const QString &configDir = {}, FilePicker *picker = nullptr,
+                     const QString &voicesDir = {}, QObject *parent = nullptr);
     ~Backend() override;
 
     QString outputDir() const { return m_outputDir; }
@@ -46,6 +48,7 @@ public:
 
     QString voice() const { return m_voice; }
     void setVoice(const QString &voice);
+    bool currentVoiceIsPiper() const { return isPiperVoice(m_voice); }
 
     int ratePercent() const { return m_ratePercent; }
     void setRatePercent(int percent);
@@ -96,6 +99,8 @@ public:
     Q_INVOKABLE QString formatTimeMs(qint64 ms) const;
 
     // Pure helpers tested directly by unit tests.
+    static bool isPiperVoice(const QString &voiceId);
+    static double piperLengthScale(int ratePercent);
     static QString sanitizeFileName(const QString &raw);
     static QStringList splitTextIntoChunks(const QString &text, int maxChars);
     static int estimateDurationSeconds(const QString &text, int ratePercent);
@@ -103,6 +108,9 @@ public:
     static QStringList buildEdgeTtsArgs(const QString &textFile, const QString &voice,
                                         int ratePercent, int pitchHz,
                                         const QString &mediaFile, const QString &subtitleFile);
+    static QStringList buildPiperArgs(const QString &modelPath, const QString &configPath,
+                                      const QString &textFile, const QString &wavFile,
+                                      int ratePercent);
     static QString buildChapterMetadata(const QList<QPair<QString, double>> &chapters,
                                         const QString &bookTitle);
     static QString findExecutable(const QString &name);
@@ -110,23 +118,28 @@ public:
 signals:
     void settingsChanged();
     void stateChanged();
+    void voicesChanged();
     void clipsChanged();
     void playingPathChanged();
     void textImported(const QString &title, const QString &content);
     void generationFinished(const QString &firstFilePath);
 
 private:
+    void loadVoices();
     void loadSettings();
     void saveSettings();
     void setError(const QString &msg);
     void setStatus(const QString &msg);
     void runNextTask();
+    void completeCurrentTask();
     void finishGeneration(bool ok, const QString &message);
     void finishMerge(bool ok, const QString &finalPath, const QString &errorMsg);
     double probeDuration(const QString &path) const;
     QString uniqueTargetPath(const QString &baseName, const QString &ext) const;
+    QString piperModelPathForVoice(const QString &voiceId) const;
 
     QString m_configDir;
+    QString m_voicesDir;
     FilePicker *m_picker = nullptr;
 
     QString m_outputDir;
@@ -152,9 +165,11 @@ private:
     QList<GenerationTask> m_queue;
     int m_totalTasks = 0;
     int m_completedTasks = 0;
+    QString m_currentTempWav;
     QString m_currentTempMp3;
     QString m_currentTempSrt;
     QString m_firstGeneratedPath;
+    bool m_piperEncoding = false;
     bool m_merging = false;
     QString m_mergeTempOut;
     QString m_mergeFinalOut;

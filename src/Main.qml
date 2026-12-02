@@ -271,7 +271,7 @@ ApplicationWindow {
 
                             ComboBox {
                                 id: voiceCombo
-                                Layout.preferredWidth: 260
+                                Layout.preferredWidth: 295
                                 model: backend.voices
                                 textRole: "label"
                                 valueRole: "id"
@@ -308,8 +308,9 @@ ApplicationWindow {
                             }
 
                             ColumnLayout {
-                                Layout.preferredWidth: 140
+                                Layout.preferredWidth: 130
                                 spacing: 0
+                                opacity: backend.currentVoiceIsPiper ? 0.45 : 1.0
 
                                 Label {
                                     text: qsTr("Pitch: %1").arg(backend.formatPitchLabel(backend.pitchHz))
@@ -323,7 +324,7 @@ ApplicationWindow {
                                     to: 20
                                     stepSize: 2
                                     value: backend.pitchHz
-                                    enabled: !backend.busy
+                                    enabled: !backend.busy && !backend.currentVoiceIsPiper
                                     onMoved: backend.pitchHz = Math.round(value)
                                 }
                             }
@@ -361,9 +362,9 @@ ApplicationWindow {
                             Item { Layout.fillWidth: true }
 
                             Switch {
-                                text: qsTr("Save .srt subtitles")
-                                checked: backend.writeSubtitles
-                                enabled: !backend.busy
+                                text: backend.currentVoiceIsPiper ? qsTr("Save .srt subtitles (Edge only)") : qsTr("Save .srt subtitles")
+                                checked: backend.writeSubtitles && !backend.currentVoiceIsPiper
+                                enabled: !backend.busy && !backend.currentVoiceIsPiper
                                 onToggled: backend.writeSubtitles = checked
                             }
                         }

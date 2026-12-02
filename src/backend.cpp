@@ -16,24 +16,13 @@
 #include <algorithm>
 #include <cmath>
 
-Backend::Backend(const QString &configDir, FilePicker *picker, QObject *parent)
+Backend::Backend(const QString &configDir, FilePicker *picker, const QString &voicesDir, QObject *parent)
     : QObject(parent),
       m_configDir(configDir.isEmpty() ? QDir::homePath() + "/.config/lektor" : configDir),
+      m_voicesDir(voicesDir.isEmpty() ? QDir::homePath() + "/.local/share/lektor/voices" : voicesDir),
       m_picker(picker),
       m_outputDir(QDir::homePath() + "/Audio/Lektor") {
-    m_voices = {
-        QVariantMap{{"id", "pl-PL-MarekNeural"}, {"label", "Polski — Marek (męski)"}, {"lang", "pl"}},
-        QVariantMap{{"id", "pl-PL-ZofiaNeural"}, {"label", "Polski — Zofia (żeński)"}, {"lang", "pl"}},
-        QVariantMap{{"id", "en-US-AndrewMultilingualNeural"}, {"label", "Multilingual — Andrew (EN/PL ♂)"}, {"lang", "multi"}},
-        QVariantMap{{"id", "en-US-EmmaMultilingualNeural"}, {"label", "Multilingual — Emma (EN/PL ♀)"}, {"lang", "multi"}},
-        QVariantMap{{"id", "en-US-BrianMultilingualNeural"}, {"label", "Multilingual — Brian (EN/PL ♂)"}, {"lang", "multi"}},
-        QVariantMap{{"id", "en-US-AvaMultilingualNeural"}, {"label", "Multilingual — Ava (EN/PL ♀)"}, {"lang", "multi"}},
-        QVariantMap{{"id", "en-GB-RyanNeural"}, {"label", "English (UK) — Ryan (♂)"}, {"lang", "en"}},
-        QVariantMap{{"id", "en-GB-SoniaNeural"}, {"label", "English (UK) — Sonia (♀)"}, {"lang", "en"}},
-        QVariantMap{{"id", "de-DE-ConradNeural"}, {"label", "Deutsch — Conrad (♂)"}, {"lang", "de"}},
-        QVariantMap{{"id", "de-DE-KatjaNeural"}, {"label", "Deutsch — Katja (♀)"}, {"lang", "de"}},
-    };
-
+    loadVoices();
     loadSettings();
     QDir().mkpath(m_outputDir);
     refreshClips();
@@ -57,47 +46,54 @@ Backend::Backend(const QString &configDir, FilePicker *picker, QObject *parent)
         if (m_queue.isEmpty())
             return;
 
-        const GenerationTask done = m_queue.takeFirst();
+        // Piper generates WAV first; transcode to high-quality MP3 before moving into place.
+        if (isPiperVoice(m_voice) && !m_piperEncoding) {
+            if (exitStatus != QProcess::NormalExit || exitCode != 0 || !QFileInfo::exists(m_currentTempWav)) {
+                QString detail = errOut;
+                if (detail.size() > 300)
+                    detail = detail.right(300);
+                finishGeneration(false, detail.isEmpty() ? tr("piper failed to generate audio.") : detail);
+                return;
+            }
+            const QString ffmpeg = findExecutable("ffmpeg");
+            if (ffmpeg.isEmpty()) {
+                finishGeneration(false, tr("ffmpeg was not found. Install ffmpeg to convert Piper WAV to MP3."));
+                return;
+            }
+            m_piperEncoding = true;
+            m_process.start(ffmpeg, {"-y", "-i", m_currentTempWav, "-c:a", "libmp3lame", "-q:a", "2", m_currentTempMp3});
+            return;
+        }
+
+        if (m_piperEncoding) {
+            QFile::remove(m_currentTempWav);
+            m_currentTempWav.clear();
+            m_piperEncoding = false;
+        }
+
         if (exitStatus != QProcess::NormalExit || exitCode != 0 || !QFileInfo::exists(m_currentTempMp3)) {
             QString detail = errOut;
             if (detail.size() > 300)
                 detail = detail.right(300);
-            finishGeneration(false, detail.isEmpty() ? tr("edge-tts failed to generate audio.") : detail);
+            finishGeneration(false, detail.isEmpty() ? tr("Audio generation failed.") : detail);
             return;
         }
 
-        // Move atomically into the user's output folder so partial files never appear.
-        QFile::remove(done.finalMp3);
-        if (!QFile::rename(m_currentTempMp3, done.finalMp3)) {
-            finishGeneration(false, tr("Could not save %1.").arg(QFileInfo(done.finalMp3).fileName()));
-            return;
-        }
-        if (!done.finalSrt.isEmpty() && QFileInfo::exists(m_currentTempSrt)) {
-            QFile::remove(done.finalSrt);
-            QFile::rename(m_currentTempSrt, done.finalSrt);
-        }
-
-        if (m_firstGeneratedPath.isEmpty())
-            m_firstGeneratedPath = done.finalMp3;
-
-        ++m_completedTasks;
-        m_progress = m_totalTasks > 0 ? static_cast<double>(m_completedTasks) / m_totalTasks : 1.0;
-        emit stateChanged();
-
-        if (m_queue.isEmpty()) {
-            finishGeneration(true, tr("Generated %n audio parts", "", m_completedTasks));
-        } else {
-            runNextTask();
-        }
+        completeCurrentTask();
     });
 
     connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
         if (!m_busy)
             return;
         if (err == QProcess::FailedToStart) {
-            const QString msg = m_merging
-                ? tr("ffmpeg was not found. Install ffmpeg to merge audio files.")
-                : tr("edge-tts was not found. Install it with: uv tool install edge-tts");
+            QString msg;
+            if (m_merging || m_piperEncoding) {
+                msg = tr("ffmpeg was not found. Install ffmpeg to process audio files.");
+            } else if (isPiperVoice(m_voice)) {
+                msg = tr("piper was not found. Install it with: uv tool install piper-tts");
+            } else {
+                msg = tr("edge-tts was not found. Install it with: uv tool install edge-tts");
+            }
             if (m_merging)
                 finishMerge(false, {}, msg);
             else
@@ -110,6 +106,53 @@ Backend::~Backend() {
     if (m_process.state() != QProcess::NotRunning) {
         m_process.kill();
         m_process.waitForFinished(1000);
+    }
+}
+
+void Backend::loadVoices() {
+    QVariantList list;
+
+    // Auto-discover any local offline Piper ONNX models in ~/.local/share/lektor/voices/.
+    QDir vdir(m_voicesDir);
+    const QFileInfoList onnxFiles = vdir.entryInfoList({"*.onnx"}, QDir::Files | QDir::Readable, QDir::Name);
+    QVariantList localPiper;
+    for (const QFileInfo &fi : onnxFiles) {
+        const QString fileName = fi.fileName();
+        QString label;
+        if (fileName == "bass_high.onnx")
+            label = "Polski — Bass High (Piper offline ♂)";
+        else if (fileName == "bass.onnx")
+            label = "Polski — Bass Medium (Piper offline ♂)";
+        else
+            label = QString("Piper (offline) — %1").arg(fi.completeBaseName());
+
+        QVariantMap entry{
+            {"id", "piper:" + fileName},
+            {"label", label},
+            {"lang", "pl"},
+            {"engine", "piper"},
+        };
+        if (fileName == "bass_high.onnx")
+            localPiper.prepend(entry);
+        else
+            localPiper.append(entry);
+    }
+
+    list << QVariantMap{{"id", "pl-PL-MarekNeural"}, {"label", "Polski — Marek (Edge Neural ♂)"}, {"lang", "pl"}, {"engine", "edge"}}
+         << QVariantMap{{"id", "pl-PL-ZofiaNeural"}, {"label", "Polski — Zofia (Edge Neural ♀)"}, {"lang", "pl"}, {"engine", "edge"}};
+    list.append(localPiper);
+    list << QVariantMap{{"id", "en-US-AndrewMultilingualNeural"}, {"label", "Multilingual — Andrew (EN/PL ♂)"}, {"lang", "multi"}, {"engine", "edge"}}
+         << QVariantMap{{"id", "en-US-EmmaMultilingualNeural"}, {"label", "Multilingual — Emma (EN/PL ♀)"}, {"lang", "multi"}, {"engine", "edge"}}
+         << QVariantMap{{"id", "en-US-BrianMultilingualNeural"}, {"label", "Multilingual — Brian (EN/PL ♂)"}, {"lang", "multi"}, {"engine", "edge"}}
+         << QVariantMap{{"id", "en-US-AvaMultilingualNeural"}, {"label", "Multilingual — Ava (EN/PL ♀)"}, {"lang", "multi"}, {"engine", "edge"}}
+         << QVariantMap{{"id", "en-GB-RyanNeural"}, {"label", "English (UK) — Ryan (♂)"}, {"lang", "en"}, {"engine", "edge"}}
+         << QVariantMap{{"id", "en-GB-SoniaNeural"}, {"label", "English (UK) — Sonia (♀)"}, {"lang", "en"}, {"engine", "edge"}}
+         << QVariantMap{{"id", "de-DE-ConradNeural"}, {"label", "Deutsch — Conrad (♂)"}, {"lang", "de"}, {"engine", "edge"}}
+         << QVariantMap{{"id", "de-DE-KatjaNeural"}, {"label", "Deutsch — Katja (♀)"}, {"lang", "de"}, {"engine", "edge"}};
+
+    if (list != m_voices) {
+        m_voices = list;
+        emit voicesChanged();
     }
 }
 
@@ -205,11 +248,29 @@ QString Backend::nextPartTitle() const {
     return QString("%1_rozdzial").arg(next, 2, 10, QLatin1Char('0'));
 }
 
+bool Backend::isPiperVoice(const QString &voiceId) {
+    return voiceId.startsWith("piper:");
+}
+
+double Backend::piperLengthScale(int ratePercent) {
+    const double speed = std::max(0.5, 1.0 + static_cast<double>(ratePercent) / 100.0);
+    return std::clamp(1.0 / speed, 0.5, 2.0);
+}
+
+QString Backend::piperModelPathForVoice(const QString &voiceId) const {
+    if (!isPiperVoice(voiceId))
+        return {};
+    const QString rel = voiceId.mid(6);
+    if (rel.contains('/') || rel.contains(".."))
+        return {};
+    return m_voicesDir + "/" + rel;
+}
+
 QString Backend::findExecutable(const QString &name) {
     const QString found = QStandardPaths::findExecutable(name);
     if (!found.isEmpty())
         return found;
-    // Desktop launchers often omit ~/.local/bin where uv tool installs edge-tts.
+    // Desktop launchers often omit ~/.local/bin where uv tool installs edge-tts and piper.
     const QString localBin = QDir::homePath() + "/.local/bin/" + name;
     if (QFileInfo(localBin).isExecutable())
         return localBin;
@@ -227,8 +288,22 @@ void Backend::generate(const QString &title, const QString &text) {
         return;
     }
 
-    const QString edgeTts = findExecutable("edge-tts");
-    if (edgeTts.isEmpty()) {
+    const bool usePiper = isPiperVoice(m_voice);
+    if (usePiper) {
+        if (findExecutable("piper").isEmpty()) {
+            setError(tr("piper was not found. Install it with: uv tool install piper-tts"));
+            return;
+        }
+        if (findExecutable("ffmpeg").isEmpty()) {
+            setError(tr("ffmpeg was not found. Install ffmpeg to convert Piper WAV to MP3."));
+            return;
+        }
+        const QString modelPath = piperModelPathForVoice(m_voice);
+        if (!QFileInfo::exists(modelPath)) {
+            setError(tr("Piper voice model not found: %1").arg(modelPath));
+            return;
+        }
+    } else if (findExecutable("edge-tts").isEmpty()) {
         setError(tr("edge-tts was not found. Install it with: uv tool install edge-tts"));
         return;
     }
@@ -250,7 +325,7 @@ void Backend::generate(const QString &title, const QString &text) {
             ? baseSlug
             : QString("%1_cz%2").arg(baseSlug).arg(i + 1, 2, 10, QLatin1Char('0'));
         const QString finalMp3 = uniqueTargetPath(partBase, "mp3");
-        const QString finalSrt = m_writeSubtitles
+        const QString finalSrt = (!usePiper && m_writeSubtitles)
             ? finalMp3.left(finalMp3.size() - 4) + ".srt"
             : QString();
         m_queue.append({chunks.at(i), finalMp3, finalSrt});
@@ -263,6 +338,7 @@ void Backend::generate(const QString &title, const QString &text) {
     }
 
     m_merging = false;
+    m_piperEncoding = false;
     m_busy = true;
     m_totalTasks = m_queue.size();
     m_completedTasks = 0;
@@ -287,21 +363,58 @@ void Backend::runNextTask() {
         finishGeneration(false, tr("Could not write temporary text file."));
         return;
     }
-    txtFile.write(task.text.toUtf8());
+    txtFile.write((task.text + "\n").toUtf8());
     txtFile.close();
 
     // Write temp output in the target directory so rename() is atomic on the same filesystem.
     m_currentTempMp3 = task.finalMp3 + ".tmp.mp3";
     m_currentTempSrt = task.finalSrt.isEmpty() ? QString() : task.finalSrt + ".tmp.srt";
+    m_currentTempWav.clear();
+    m_piperEncoding = false;
 
-    const QString edgeTts = findExecutable("edge-tts");
-    const QStringList args = buildEdgeTtsArgs(txtPath, m_voice, m_ratePercent, m_pitchHz,
-                                              m_currentTempMp3, m_currentTempSrt);
-    m_process.start(edgeTts, args);
+    if (isPiperVoice(m_voice)) {
+        m_currentTempWav = m_tempDir->filePath(QString("part_%1.wav").arg(idx));
+        const QString modelPath = piperModelPathForVoice(m_voice);
+        const QString configPath = QFileInfo::exists(modelPath + ".json") ? modelPath + ".json" : QString();
+        const QStringList args = buildPiperArgs(modelPath, configPath, txtPath, m_currentTempWav, m_ratePercent);
+        m_process.start(findExecutable("piper"), args);
+    } else {
+        const QStringList args = buildEdgeTtsArgs(txtPath, m_voice, m_ratePercent, m_pitchHz,
+                                                  m_currentTempMp3, m_currentTempSrt);
+        m_process.start(findExecutable("edge-tts"), args);
+    }
+}
+
+void Backend::completeCurrentTask() {
+    const GenerationTask done = m_queue.takeFirst();
+    QFile::remove(done.finalMp3);
+    if (!QFile::rename(m_currentTempMp3, done.finalMp3)) {
+        finishGeneration(false, tr("Could not save %1.").arg(QFileInfo(done.finalMp3).fileName()));
+        return;
+    }
+    if (!done.finalSrt.isEmpty() && QFileInfo::exists(m_currentTempSrt)) {
+        QFile::remove(done.finalSrt);
+        QFile::rename(m_currentTempSrt, done.finalSrt);
+    }
+
+    if (m_firstGeneratedPath.isEmpty())
+        m_firstGeneratedPath = done.finalMp3;
+
+    ++m_completedTasks;
+    m_progress = m_totalTasks > 0 ? static_cast<double>(m_completedTasks) / m_totalTasks : 1.0;
+    emit stateChanged();
+
+    if (m_queue.isEmpty()) {
+        finishGeneration(true, tr("Generated %n audio parts", "", m_completedTasks));
+    } else {
+        runNextTask();
+    }
 }
 
 void Backend::finishGeneration(bool ok, const QString &message) {
     if (!ok) {
+        if (!m_currentTempWav.isEmpty())
+            QFile::remove(m_currentTempWav);
         QFile::remove(m_currentTempMp3);
         if (!m_currentTempSrt.isEmpty())
             QFile::remove(m_currentTempSrt);
@@ -313,6 +426,7 @@ void Backend::finishGeneration(bool ok, const QString &message) {
     }
 
     m_tempDir.reset();
+    m_piperEncoding = false;
     m_busy = false;
     if (ok)
         m_progress = 1.0;
@@ -334,6 +448,8 @@ void Backend::cancelWork() {
         m_process.kill();
         m_process.waitForFinished(1000);
     }
+    if (!m_currentTempWav.isEmpty())
+        QFile::remove(m_currentTempWav);
     if (!m_currentTempMp3.isEmpty())
         QFile::remove(m_currentTempMp3);
     if (!m_currentTempSrt.isEmpty())
@@ -342,6 +458,7 @@ void Backend::cancelWork() {
         QFile::remove(m_mergeTempOut);
 
     m_tempDir.reset();
+    m_piperEncoding = false;
     m_busy = false;
     m_merging = false;
     m_progress = 0.0;
@@ -449,6 +566,8 @@ void Backend::finishMerge(bool ok, const QString &finalPath, const QString &erro
 }
 
 void Backend::refreshClips() {
+    loadVoices();
+
     // Preserve custom user order and selection state across refreshes.
     QHash<QString, bool> previousSelected;
     QStringList previousOrder;
@@ -627,7 +746,6 @@ QString Backend::formatTimeMs(qint64 ms) const {
 
 QString Backend::sanitizeFileName(const QString &raw) {
     QString s = raw.trimmed();
-    // Transliterate Polish diacritics so filenames work reliably across phones and editors.
     static const QList<QPair<QString, QString>> map = {
         {"ą", "a"}, {"ć", "c"}, {"ę", "e"}, {"ł", "l"}, {"ń", "n"}, {"ó", "o"}, {"ś", "s"}, {"ź", "z"}, {"ż", "z"},
         {"Ą", "A"}, {"Ć", "C"}, {"Ę", "E"}, {"Ł", "L"}, {"Ń", "N"}, {"Ó", "O"}, {"Ś", "S"}, {"Ź", "Z"}, {"Ż", "Z"},
@@ -680,7 +798,6 @@ QStringList Backend::splitTextIntoChunks(const QString &text, int maxChars) {
             continue;
         }
 
-        // Split long paragraph along sentence boundaries.
         const QStringList sentences = para.split(sentenceSplit, Qt::SkipEmptyParts);
         for (const QString &sentRaw : sentences) {
             const QString sent = sentRaw.trimmed();
@@ -697,7 +814,6 @@ QStringList Backend::splitTextIntoChunks(const QString &text, int maxChars) {
                 continue;
             }
 
-            // Fallback for very long sentences without punctuation: split by words.
             flush();
             const QStringList words = sent.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
             for (const QString &w : words) {
@@ -716,7 +832,6 @@ int Backend::estimateDurationSeconds(const QString &text, int ratePercent) {
     const QString trimmed = text.trimmed();
     if (trimmed.isEmpty())
         return 0;
-    // Polish and English neural voices read roughly 14.5 characters per second at +0%.
     const double speedFactor = std::max(0.5, 1.0 + static_cast<double>(ratePercent) / 100.0);
     const double charsPerSec = 14.5 * speedFactor;
     return std::max(1, static_cast<int>(std::round(trimmed.size() / charsPerSec)));
@@ -738,8 +853,6 @@ QStringList Backend::buildEdgeTtsArgs(const QString &textFile, const QString &vo
     const QString rate = QString("%1%2%").arg(ratePercent >= 0 ? "+" : "").arg(ratePercent);
     const QString pitch = QString("%1%2Hz").arg(pitchHz >= 0 ? "+" : "").arg(pitchHz);
 
-    // Use --flag=value for rate and pitch so negative values like -10% are never
-    // misinterpreted as CLI options by argparse.
     QStringList args{
         "--file", textFile,
         "--voice", voice,
@@ -750,6 +863,21 @@ QStringList Backend::buildEdgeTtsArgs(const QString &textFile, const QString &vo
     };
     if (!subtitleFile.isEmpty())
         args << "--write-subtitles" << subtitleFile;
+    return args;
+}
+
+QStringList Backend::buildPiperArgs(const QString &modelPath, const QString &configPath,
+                                    const QString &textFile, const QString &wavFile,
+                                    int ratePercent) {
+    QStringList args{
+        "-m", modelPath,
+        "-i", textFile,
+        "-f", wavFile,
+        "--length-scale", QString::number(piperLengthScale(ratePercent), 'f', 3),
+        "--sentence-silence", "0.25",
+    };
+    if (!configPath.isEmpty())
+        args << "-c" << configPath;
     return args;
 }
 
