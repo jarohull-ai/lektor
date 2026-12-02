@@ -1,9 +1,7 @@
 MIT License
 
-Copyright (c) 2026 Jaro
-
-Includes Theme, Translator, and app scaffold patterns derived from Omacut and
-Monologue (MIT License, Copyright (c) David Heinemeier Hansson).
+Copyright (c) 2026 jarohull-ai
+Copyright (c) David Heinemeier Hansson (Theme, Translator, and app scaffold patterns derived from Omacut and Monologue)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
